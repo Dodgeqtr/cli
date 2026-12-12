@@ -1,0 +1,20 @@
+name: SARIF normalization regression tests
+on:
+  pull_request:
+    branches: [trunk]
+  push:
+    branches: [trunk]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate SARIF fixer without requiring vulnerability credentials
+        run: |
+          python -m unittest discover -s tests -p test_sarif_normalization.py -v
+          python -m py_compile scripts/normalize_govulncheck_sarif.py
