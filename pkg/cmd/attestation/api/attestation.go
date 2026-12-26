@@ -8,16 +8,12 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 )
 
-const (
-	GetAttestationByRepoAndSubjectDigestPath  = "repos/%s/attestations/%s"
-	GetAttestationByOwnerAndSubjectDigestPath = "orgs/%s/attestations/%s"
-)
-
 var ErrNoAttestationsFound = errors.New("no attestations found")
 
 type Attestation struct {
 	Bundle    *bundle.Bundle `json:"bundle"`
 	BundleURL string         `json:"bundle_url"`
+	Initiator string         `json:"initiator"`
 }
 
 type AttestationsResponse struct {

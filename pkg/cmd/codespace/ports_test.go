@@ -9,11 +9,12 @@ import (
 	"github.com/cli/cli/v2/internal/codespaces/api"
 	"github.com/cli/cli/v2/internal/codespaces/connection"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestListPorts(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mockApi := GetMockApi(false)
 	ios, _, _, _ := iostreams.Test()
@@ -27,6 +28,40 @@ func TestListPorts(t *testing.T) {
 	err := a.ListPorts(ctx, selector, nil)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestListPorts_escapesControlSequencesInLabel(t *testing.T) {
+	tests := []struct {
+		name string
+		tty  bool
+	}{
+		{name: "tty", tty: true},
+		{name: "not tty", tty: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockApi := GetMockApi(false)
+			mockApi.GetCodespaceRepositoryContentsFunc = func(ctx context.Context, codespace *api.Codespace, path string) ([]byte, error) {
+				return []byte(`{"portsAttributes":{"0":{"label":"web \u001b]0;title\u0007end"}}}`), nil
+			}
+			ios, _, stdout, _ := iostreams.Test()
+			ios.SetStdoutTTY(tt.tty)
+
+			a := &App{
+				io:        ios,
+				apiClient: mockApi,
+			}
+
+			selector := &CodespaceSelector{api: a.apiClient, codespaceName: "codespace-name"}
+			err := a.ListPorts(t.Context(), selector, nil)
+			require.NoError(t, err)
+
+			assert.Contains(t, stdout.String(), `web ^[]0;title^Gend`)
+			assert.NotContains(t, stdout.String(), "\x1b]")
+			assert.NotContains(t, stdout.String(), "\a")
+		})
 	}
 }
 
@@ -118,7 +153,7 @@ func TestPendingOperationDisallowsForwardPorts(t *testing.T) {
 	app := testingPortsApp()
 	selector := &CodespaceSelector{api: app.apiClient, codespaceName: "disabledCodespace"}
 
-	if err := app.ForwardPorts(context.Background(), selector, nil); err != nil {
+	if err := app.ForwardPorts(context.Background(), selector, nil, false); err != nil {
 		if err.Error() != "codespace is disabled while it has a pending operation: Some pending operation" {
 			t.Errorf("expected pending operation error, but got: %v", err)
 		}
@@ -159,7 +194,7 @@ func GetMockApi(allowOrgPorts bool) *apiClientMock {
 		GetCodespaceRepositoryContentsFunc: func(ctx context.Context, codespace *api.Codespace, path string) ([]byte, error) {
 			return nil, nil
 		},
-		HTTPClientFunc: func() (*http.Client, error) {
+		ExternalHTTPClientFunc: func() (*http.Client, error) {
 			return connection.NewMockHttpClient()
 		},
 	}

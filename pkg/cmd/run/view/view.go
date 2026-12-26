@@ -10,19 +10,24 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/browser"
-	"github.com/cli/cli/v2/internal/ghinstance"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/text"
 	"github.com/cli/cli/v2/pkg/cmd/run/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/cli/go-gh/v2/pkg/asciisanitizer"
 	"github.com/spf13/cobra"
+	"golang.org/x/text/transform"
 )
 
 type RunLogCache struct {
@@ -93,6 +98,9 @@ type ViewOptions struct {
 
 	Prompt   bool
 	Exporter cmdutil.Exporter
+	Detector fd.Detector
+
+	InvokingAgent string
 
 	Now func() time.Time
 }
@@ -104,6 +112,8 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 		Prompter:   f.Prompter,
 		Now:        time.Now,
 		Browser:    f.Browser,
+
+		InvokingAgent: f.InvokingAgent,
 	}
 
 	cmd := &cobra.Command{
@@ -122,6 +132,12 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 			Additionally, due to similar platform constraints, some log lines may not be
 			associated with a specific step within a job. In these cases, the step name will
 			appear as %[1]sUNKNOWN STEP%[1]s in the log output.
+
+			This command shows a snapshot. To wait for the workflow runs of a pull request on %[1]sgithub.com%[1]s to
+			finish, use %[1]sgh event listen%[1]s with the
+			%[1]scom.github.pull_request.check_suite.status.changed.v1%[1]s event instead of polling this command. Each
+			check suite, such as a workflow run, sends its own event when it completes. Changes made before the listener
+			starts are not reported, so read the checks once it is listening.
 		`, "`", maxAPILogFetchers),
 		Args: cobra.MaximumNArgs(1),
 		Example: heredoc.Doc(`
@@ -258,11 +274,12 @@ func runView(opts *ViewOptions) error {
 
 	if shouldFetchJobs(opts) {
 		opts.IO.StartProgressIndicator()
-		jobs, err = shared.GetJobs(client, repo, run, attempt)
+		jobs, err = shared.GetJobs(client, repo, run.ID, safeurl.NewImmutableSafeURL(run.JobsURL), attempt)
 		opts.IO.StopProgressIndicator()
 		if err != nil {
 			return err
 		}
+		run.Jobs = jobs
 	}
 
 	if opts.Prompt && len(jobs) > 1 {
@@ -279,6 +296,11 @@ func runView(opts *ViewOptions) error {
 	}
 
 	if opts.Exporter != nil {
+		if opts.InvokingAgent != "" && run.Status != shared.Completed {
+			if number, err := shared.PullRequestForRun(client, repo, *run); err == nil {
+				printEventListenHint(opts, httpClient, repo, run, number)
+			}
+		}
 		return opts.Exporter.Write(opts.IO, run)
 	}
 
@@ -296,11 +318,12 @@ func runView(opts *ViewOptions) error {
 
 	if selectedJob == nil && len(jobs) == 0 {
 		opts.IO.StartProgressIndicator()
-		jobs, err = shared.GetJobs(client, repo, run, attempt)
+		jobs, err = shared.GetJobs(client, repo, run.ID, safeurl.NewImmutableSafeURL(run.JobsURL), attempt)
 		opts.IO.StopProgressIndicator()
 		if err != nil {
 			return fmt.Errorf("failed to get jobs: %w", err)
 		}
+		run.Jobs = jobs
 	} else if selectedJob != nil {
 		jobs = []shared.Job{*selectedJob}
 	}
@@ -331,13 +354,21 @@ func runView(opts *ViewOptions) error {
 			return err
 		}
 
-		return displayLogSegments(opts.IO.Out, segments)
+		if err := displayLogSegments(opts.IO.Out, segments); err != nil {
+			return err
+		}
+
+		if opts.ExitStatus && shared.IsFailureState(run.Conclusion) {
+			return cmdutil.SilentError
+		}
+		return nil
 	}
 
 	prNumber := ""
 	number, err := shared.PullRequestForRun(client, repo, *run)
 	if err == nil {
 		prNumber = fmt.Sprintf(" %s#%d", ghrepo.FullName(repo), number)
+		printEventListenHint(opts, httpClient, repo, run, number)
 	}
 
 	var artifacts []shared.Artifact
@@ -449,30 +480,29 @@ func shouldFetchJobs(opts *ViewOptions) bool {
 		return true
 	}
 	if opts.Exporter != nil {
-		for _, f := range opts.Exporter.Fields() {
-			if f == "jobs" {
-				return true
-			}
+		if slices.Contains(opts.Exporter.Fields(), "jobs") {
+			return true
 		}
 	}
 	return false
 }
 
-func getLog(httpClient *http.Client, logURL string) (io.ReadCloser, error) {
-	req, err := http.NewRequest("GET", logURL, nil)
+func getLog(httpClient *http.Client, hostname string, logPath safeurl.SafeURL) (io.ReadCloser, error) {
+	// The response body is the log archive, which is handed to the caller rather than decoded.
+	// TODO(api-client-rollout)
+	// This line of code is part of a mechanical roll out of the api client.
+	// As a follow up, consider whether the api client can be injected to this call site, rather than constructed
+	resp, err := api.NewClientFromHTTP(httpClient).Request(hostname, http.MethodGet, logPath.String(), nil)
 	if err != nil {
+		if httpErr, ok := errors.AsType[api.HTTPError](err); ok && httpErr.StatusCode == http.StatusNotFound {
+			return nil, errors.New("log not found")
+		}
 		return nil, err
 	}
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode == 404 {
-		return nil, errors.New("log not found")
-	} else if resp.StatusCode != 200 {
-		return nil, api.HandleHTTPError(resp)
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		return nil, api.UnexpectedStatusError(resp)
 	}
 
 	return resp.Body, nil
@@ -487,15 +517,19 @@ func getRunLog(cache RunLogCache, httpClient *http.Client, repo ghrepo.Interface
 
 	if !isCached {
 		// Run log does not exist in cache so retrieve and store it
-		logURL := fmt.Sprintf("%srepos/%s/actions/runs/%d/logs",
-			ghinstance.RESTPrefix(repo.RepoHost()), ghrepo.FullName(repo), run.ID)
-
-		if attempt > 0 {
-			logURL = fmt.Sprintf("%srepos/%s/actions/runs/%d/attempts/%d/logs",
-				ghinstance.RESTPrefix(repo.RepoHost()), ghrepo.FullName(repo), run.ID, attempt)
+		logPath, err := safeurl.JoinPath("repos", repo.RepoOwner(), repo.RepoName(), "actions", "runs", strconv.FormatInt(run.ID, 10), "logs")
+		if err != nil {
+			return nil, err
 		}
 
-		resp, err := getLog(httpClient, logURL)
+		if attempt > 0 {
+			logPath, err = safeurl.JoinPath("repos", repo.RepoOwner(), repo.RepoName(), "actions", "runs", strconv.FormatInt(run.ID, 10), "attempts", strconv.FormatUint(attempt, 10), "logs")
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		resp, err := getLog(httpClient, repo.RepoHost(), logPath)
 		if err != nil {
 			return nil, err
 		}
@@ -572,9 +606,22 @@ func displayLogSegments(w io.Writer, segments []logSegment) error {
 }
 
 func copyLogWithLinePrefix(w io.Writer, r io.Reader, prefix string) error {
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		fmt.Fprintf(w, "%s%s\n", prefix, scanner.Text())
+	sanitized := transform.NewReader(r, &asciisanitizer.Sanitizer{})
+	reader := bufio.NewReader(sanitized)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if _, writeErr := fmt.Fprintf(w, "%s%s\n", prefix, line); writeErr != nil {
+				return writeErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return nil
 }

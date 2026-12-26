@@ -46,8 +46,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":             "winter-foods",
 								"description":      "roasted chestnuts",
 								"homepageUrl":      "http://example.com",
@@ -87,8 +87,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":             "winter-foods",
 								"description":      "roasted chestnuts",
 								"homepageUrl":      "http://example.com",
@@ -130,8 +130,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":             "crisps",
 								"visibility":       "INTERNAL",
 								"ownerId":          "ORGID",
@@ -173,8 +173,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":             "crisps",
 								"visibility":       "INTERNAL",
 								"ownerId":          "ORGID",
@@ -218,8 +218,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "PRIVATE",
@@ -263,8 +263,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "PRIVATE",
@@ -286,8 +286,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"repositoryId":     "REPOID",
 								"hasIssuesEnabled": true,
 								"hasWikiEnabled":   false,
@@ -328,8 +328,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "PRIVATE",
@@ -351,8 +351,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"repositoryId":     "REPOID",
 								"hasIssuesEnabled": false,
 								"hasWikiEnabled":   true,
@@ -393,8 +393,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "PRIVATE",
@@ -416,8 +416,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"repositoryId":     "REPOID",
 								"hasIssuesEnabled": false,
 								"hasWikiEnabled":   false,
@@ -459,8 +459,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "PRIVATE",
@@ -482,8 +482,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"repositoryId":     "REPOID",
 								"hasIssuesEnabled": true,
 								"hasWikiEnabled":   true,
@@ -526,8 +526,8 @@ func Test_repoCreate(t *testing.T) {
 								}
 							}
 						}`,
-						func(inputs map[string]interface{}) {
-							assert.Equal(t, map[string]interface{}{
+						func(inputs map[string]any) {
+							assert.Equal(t, map[string]any{
 								"name":               "gen-project",
 								"description":        "my generated project",
 								"visibility":         "INTERNAL",
@@ -554,8 +554,8 @@ func Test_repoCreate(t *testing.T) {
 			stubs: func(t *testing.T, r *httpmock.Registry) {
 				r.Register(
 					httpmock.REST("POST", "user/repos"),
-					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]interface{}) {
-						assert.Equal(t, map[string]interface{}{
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
 							"name":               "crisps",
 							"private":            true,
 							"gitignore_template": "Go",
@@ -577,8 +577,8 @@ func Test_repoCreate(t *testing.T) {
 			stubs: func(t *testing.T, r *httpmock.Registry) {
 				r.Register(
 					httpmock.REST("POST", "user/repos"),
-					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]interface{}) {
-						assert.Equal(t, map[string]interface{}{
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
 							"name":       "crisps",
 							"private":    false,
 							"has_issues": false,
@@ -588,6 +588,97 @@ func Test_repoCreate(t *testing.T) {
 					}))
 			},
 			wantRepo: "https://github.com/snacks-inc/crisps",
+		},
+		{
+			name:     "create with SHA-256 hash algorithm",
+			hostname: "github.com",
+			input: repoCreateInput{
+				Name:             "crisps",
+				Visibility:       "private",
+				HashAlgorithm:    "sha256",
+				HasIssuesEnabled: true,
+				HasWikiEnabled:   true,
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
+							"name":           "crisps",
+							"private":        true,
+							"hash_algorithm": "sha256",
+							"has_issues":     true,
+							"has_wiki":       true,
+						}, payload)
+					}))
+				r.Exclude(
+					t,
+					httpmock.GraphQL(`mutation RepositoryCreate\b`),
+				)
+			},
+			wantRepo: "https://github.com/snacks-inc/crisps",
+		},
+		{
+			name:     "create with SHA-256 hash algorithm on GHE.com",
+			hostname: "tenant.ghe.com",
+			input: repoCreateInput{
+				Name:          "crisps",
+				Visibility:    "private",
+				HashAlgorithm: "sha256",
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, "sha256", payload["hash_algorithm"])
+					}))
+			},
+			wantRepo: "https://tenant.ghe.com/snacks-inc/crisps",
+		},
+		{
+			name:     "create through REST for another user",
+			hostname: "github.com",
+			input: repoCreateInput{
+				Name:          "crisps",
+				Visibility:    "private",
+				OwnerLogin:    "other-user",
+				HashAlgorithm: "sha256",
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("GET", "users/other-user"),
+					httpmock.StringResponse(`{ "node_id": "OTHERID", "type": "User" }`))
+				r.Register(
+					httpmock.GraphQL(`query UserCurrent\b`),
+					httpmock.StringResponse(`{"data": {"viewer": {"login": "monalisa"}}}`))
+				r.Exclude(t, httpmock.REST("POST", "user/repos"))
+			},
+			wantErr: true,
+			errMsg:  "cannot create a repository for other-user: repositories can only be created for the authenticated user or an organization",
+		},
+		{
+			name:     "create through REST for the authenticated user named explicitly",
+			hostname: "github.com",
+			input: repoCreateInput{
+				Name:          "crisps",
+				Visibility:    "private",
+				OwnerLogin:    "MonaLisa",
+				HashAlgorithm: "sha256",
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("GET", "users/MonaLisa"),
+					httpmock.StringResponse(`{ "node_id": "MONAID", "type": "User" }`))
+				r.Register(
+					httpmock.GraphQL(`query UserCurrent\b`),
+					httpmock.StringResponse(`{"data": {"viewer": {"login": "monalisa"}}}`))
+				r.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "monalisa"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, "sha256", payload["hash_algorithm"])
+					}))
+			},
+			wantRepo: "https://github.com/monalisa/crisps",
 		},
 		{
 			name:     "create with license and gitignore on Enterprise",
@@ -603,8 +694,8 @@ func Test_repoCreate(t *testing.T) {
 			stubs: func(t *testing.T, r *httpmock.Registry) {
 				r.Register(
 					httpmock.REST("POST", "api/v3/user/repos"),
-					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]interface{}) {
-						assert.Equal(t, map[string]interface{}{
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
 							"name":               "crisps",
 							"private":            true,
 							"gitignore_template": "Go",
@@ -634,8 +725,8 @@ func Test_repoCreate(t *testing.T) {
 					httpmock.StringResponse(`{ "node_id": "ORGID", "type": "Organization" }`))
 				r.Register(
 					httpmock.REST("POST", "orgs/snacks-inc/repos"),
-					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]interface{}) {
-						assert.Equal(t, map[string]interface{}{
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
 							"name":               "crisps",
 							"private":            false,
 							"visibility":         "internal",
@@ -667,8 +758,8 @@ func Test_repoCreate(t *testing.T) {
 					httpmock.StringResponse(`{ "node_id": "TEAMID", "id": 1234, "organization": {"node_id": "ORGID"} }`))
 				r.Register(
 					httpmock.REST("POST", "orgs/snacks-inc/repos"),
-					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]interface{}) {
-						assert.Equal(t, map[string]interface{}{
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
 							"name":               "crisps",
 							"private":            false,
 							"visibility":         "internal",

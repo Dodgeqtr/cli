@@ -117,7 +117,7 @@ func NewCmdChecks(f *cmdutil.Factory, runF func(*ChecksOptions) error) *cobra.Co
 	cmd.Flags().BoolVarP(&opts.WebMode, "web", "w", false, "Open the web browser to show details about checks")
 	cmd.Flags().BoolVarP(&opts.Watch, "watch", "", false, "Watch checks until they finish")
 	cmd.Flags().BoolVarP(&opts.FailFast, "fail-fast", "", false, "Exit watch mode on first check failure")
-	cmd.Flags().IntVarP(&interval, "interval", "i", 10, "Refresh interval in seconds when using `--watch` flag")
+	cmd.Flags().IntVarP(&interval, "interval", "i", 10, "Refresh interval in seconds in watch mode")
 	cmd.Flags().BoolVar(&opts.Required, "required", false, "Only show checks that are required")
 
 	cmdutil.AddJSONFlags(cmd, &opts.Exporter, prCheckFields)
@@ -172,8 +172,7 @@ func checksRun(opts *ChecksOptions) error {
 	var includeEvent bool
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(client, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, repo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(client, repo.RepoHost(), time.Hour*24)
 	}
 	if features, featuresErr := opts.Detector.PullRequestFeatures(); featuresErr != nil {
 		return featuresErr
@@ -270,7 +269,7 @@ func populateStatusChecks(client *http.Client, repo ghrepo.Interface, pr *api.Pu
 		}
 	}`, api.RequiredStatusCheckRollupGraphQL("$id", "$endCursor", includeEvent))
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"id": pr.ID,
 	}
 

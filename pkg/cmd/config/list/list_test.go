@@ -39,7 +39,7 @@ func TestNewCmdConfigList(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &cmdutil.Factory{
 				Config: func() (gh.Config, error) {
-					return config.NewBlankConfig(), nil
+					return config.NewMockConfig(), nil
 				},
 			}
 
@@ -81,7 +81,8 @@ func Test_listRun(t *testing.T) {
 		{
 			name: "list",
 			config: func() gh.Config {
-				cfg := config.NewBlankConfig()
+				cfg := config.NewMockConfig()
+				cfg.Set("HOST", "api_host", "api-gateway.example.com")
 				cfg.Set("HOST", "git_protocol", "ssh")
 				cfg.Set("HOST", "editor", "/usr/bin/vim")
 				cfg.Set("HOST", "prompt", "disabled")
@@ -89,21 +90,27 @@ func Test_listRun(t *testing.T) {
 				cfg.Set("HOST", "pager", "less")
 				cfg.Set("HOST", "http_unix_socket", "")
 				cfg.Set("HOST", "browser", "brave")
+				cfg.Set("", "clipboard", "enabled")
 				return cfg
 			}(),
 			input: &ListOptions{Hostname: "HOST"},
 			stdout: heredoc.Doc(`
+				api_host=api-gateway.example.com
 				git_protocol=ssh
 				editor=/usr/bin/vim
 				prompt=disabled
 				prefer_editor_prompt=enabled
+				expiring_credentials=enabled
+				refresh_log_path=
 				pager=less
 				http_unix_socket=
 				browser=brave
+				clipboard=enabled
 				color_labels=disabled
 				accessible_colors=disabled
 				accessible_prompter=disabled
 				spinner=enabled
+				telemetry=enabled
 			`),
 		},
 	}

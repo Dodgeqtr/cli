@@ -20,6 +20,7 @@ import (
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/pkg/extensions"
 	"github.com/cli/cli/v2/pkg/findsh"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -52,10 +53,11 @@ type Manager struct {
 	gitClient  gitClient
 	config     gh.Config
 	io         *iostreams.IOStreams
+	ghPath     string
 	dryRunMode bool
 }
 
-func NewManager(ios *iostreams.IOStreams, gc *git.Client) *Manager {
+func NewManager(ios *iostreams.IOStreams, gc *git.Client, ghPath string) *Manager {
 	return &Manager{
 		dataDir: config.DataDir,
 		updateDir: func() string {
@@ -73,6 +75,7 @@ func NewManager(ios *iostreams.IOStreams, gc *git.Client) *Manager {
 		},
 		io:        ios,
 		gitClient: &gitExecuter{client: gc},
+		ghPath:    ghPath,
 	}
 }
 
@@ -127,6 +130,9 @@ func (m *Manager) Dispatch(args []string, stdin io.Reader, stdout, stderr io.Wri
 		forwardArgs = append([]string{"-c", `command "$@"`, "--", exe}, forwardArgs...)
 		externalCmd = m.newCommand(shExe, forwardArgs...)
 	}
+	// Tell the extension that gh dispatched it and provide a reliable path back to this executable.
+	externalCmd.Env = append(externalCmd.Environ(), "GH_EXTENSION=1", "GH_PATH="+m.ghPath)
+
 	externalCmd.Stdin = stdin
 	externalCmd.Stdout = stdout
 	externalCmd.Stderr = stderr
@@ -155,7 +161,10 @@ func (m *Manager) list(includeMetadata bool) ([]*Extension, error) {
 			continue
 		}
 		if f.IsDir() {
-			if _, err := os.Stat(filepath.Join(dir, f.Name(), manifestName)); err == nil {
+			// A Git extension's directory is a clone, so a manifest there comes from the extension's repository, not from gh.
+			_, manifestErr := os.Stat(filepath.Join(dir, f.Name(), manifestName))
+			_, gitErr := os.Stat(filepath.Join(dir, f.Name(), ".git"))
+			if manifestErr == nil && os.IsNotExist(gitErr) {
 				results = append(results, &Extension{
 					path:       filepath.Join(dir, f.Name(), f.Name()),
 					kind:       BinaryKind,
@@ -268,7 +277,7 @@ func (m *Manager) Install(repo ghrepo.Interface, target string) error {
 		return err
 	}
 	if !hs {
-		return fmt.Errorf("extension is not installable: no usable release artifact or script found in %s", repo)
+		return fmt.Errorf("extension is not installable: no usable release artifact or script found in %s", ghrepo.FullName(repo))
 	}
 
 	return m.installGit(repo, target)
@@ -346,7 +355,7 @@ func (m *Manager) installBin(repo ghrepo.Interface, target string) error {
 	binPath := filepath.Join(targetDir, name)
 	binPath += ext
 
-	err = downloadAsset(m.client, *asset, binPath)
+	err = downloadAsset(m.client, repo.RepoHost(), safeurl.NewImmutableSafeURL(asset.APIURL), binPath)
 	if err != nil {
 		return fmt.Errorf("failed to download asset %s: %w", asset.Name, err)
 	}
@@ -567,6 +576,16 @@ func (m *Manager) upgradeBinExtension(ext *Extension) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse URL %s: %w", ext.URL(), err)
 	}
+	installedDir := filepath.Dir(ext.Path())
+	targetDir := filepath.Join(m.installDir(), repo.RepoName())
+	installedInfo, err := os.Stat(installedDir)
+	if err != nil {
+		return fmt.Errorf("failed to stat extension directory %s: %w", installedDir, err)
+	}
+	targetInfo, err := os.Stat(targetDir)
+	if err != nil || !os.SameFile(installedInfo, targetInfo) {
+		return fmt.Errorf("manifest for extension %q names a different repository: %s", ext.Name(), ghrepo.FullName(repo))
+	}
 	return m.installBin(repo, "")
 }
 
@@ -609,8 +628,18 @@ var scriptTmpl string
 //go:embed ext_tmpls/buildScript.sh
 var buildScript []byte
 
-func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType) error {
-	if _, err := m.gitClient.CommandOutput([]string{"init", "--quiet", name}); err != nil {
+func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+	var createOpts extensions.CreateOptions
+	for _, opt := range opts {
+		opt(&createOpts)
+	}
+
+	initArgs := []string{"init", "--quiet"}
+	if createOpts.HashAlgorithm != "" {
+		initArgs = append(initArgs, "--object-format="+createOpts.HashAlgorithm)
+	}
+	initArgs = append(initArgs, name)
+	if _, err := m.gitClient.CommandOutput(initArgs); err != nil {
 		return err
 	}
 

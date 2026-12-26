@@ -7,13 +7,17 @@ import (
 	"regexp"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authflow"
+	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/internal/run"
+	"github.com/cli/cli/v2/pkg/cmd/auth/shared/gitcredentials"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -34,6 +38,8 @@ func stubHomeDir(t *testing.T, dir string) {
 }
 
 func Test_NewCmdLogin(t *testing.T) {
+	const expiringDeprecation = "Flag --expiring has been deprecated, expiring credentials are now the default; use `--no-expiring` to opt out\n"
+
 	tests := []struct {
 		name        string
 		cli         string
@@ -42,6 +48,7 @@ func Test_NewCmdLogin(t *testing.T) {
 		defaultHost string
 		wants       LoginOptions
 		wantsErr    bool
+		wantStderr  string
 	}{
 		{
 			name:  "nontty, with-token",
@@ -137,7 +144,7 @@ func Test_NewCmdLogin(t *testing.T) {
 				Hostname:    "github.com",
 				Web:         true,
 				Interactive: true,
-				Clipboard:   true,
+				Clipboard:   new(true),
 			},
 		},
 		{
@@ -146,8 +153,67 @@ func Test_NewCmdLogin(t *testing.T) {
 			wants: LoginOptions{
 				Hostname:  "github.com",
 				Web:       true,
-				Clipboard: true,
+				Clipboard: new(true),
 			},
+		},
+		{
+			name: "nontty web and clipboard disabled",
+			cli:  "--web --clipboard=false",
+			wants: LoginOptions{
+				Hostname:  "github.com",
+				Web:       true,
+				Clipboard: new(false),
+			},
+		},
+		{
+			name: "nontty expiring",
+			cli:  "--expiring",
+			wants: LoginOptions{
+				Hostname: "github.com",
+			},
+			wantStderr: expiringDeprecation,
+		},
+		{
+			name: "nontty deprecated expiring=false is ignored",
+			cli:  "--expiring=false",
+			wants: LoginOptions{
+				Hostname: "github.com",
+			},
+			wantStderr: expiringDeprecation,
+		},
+		{
+			name: "nontty no-expiring",
+			cli:  "--no-expiring",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(false),
+			},
+		},
+		{
+			name: "nontty no-expiring=false",
+			cli:  "--no-expiring=false",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(true),
+			},
+		},
+		{
+			name: "deprecated expiring does not override no-expiring",
+			cli:  "--no-expiring --expiring",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(false),
+			},
+			wantStderr: expiringDeprecation,
+		},
+		{
+			name: "deprecated expiring=false does not override no-expiring=false",
+			cli:  "--expiring=false --no-expiring=false",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(true),
+			},
+			wantStderr: expiringDeprecation,
 		},
 		{
 			name:     "tty web",
@@ -171,6 +237,36 @@ func Test_NewCmdLogin(t *testing.T) {
 			name:     "web and with-token",
 			cli:      "--web --with-token",
 			wantsErr: true,
+		},
+		{
+			name:     "deprecated expiring and with-token",
+			cli:      "--expiring --with-token",
+			wantsErr: true,
+		},
+		{
+			name:  "deprecated expiring=false and with-token",
+			cli:   "--expiring=false --with-token",
+			stdin: "abc123\n",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Token:    "abc123",
+			},
+			wantStderr: expiringDeprecation,
+		},
+		{
+			name:     "no-expiring=false and with-token",
+			cli:      "--no-expiring=false --with-token",
+			wantsErr: true,
+		},
+		{
+			name:  "no-expiring and with-token",
+			cli:   "--no-expiring --with-token",
+			stdin: "abc123\n",
+			wants: LoginOptions{
+				Hostname: "github.com",
+				Token:    "abc123",
+				Expiring: new(false),
+			},
 		},
 		{
 			name:     "tty one scope",
@@ -266,10 +362,10 @@ func Test_NewCmdLogin(t *testing.T) {
 			}
 
 			argv, err := shlex.Split(tt.cli)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			var gotOpts *LoginOptions
-			cmd := NewCmdLogin(f, func(opts *LoginOptions) error {
+			cmd := NewCmdLogin(f, nil, func(opts *LoginOptions) error {
 				gotOpts = opts
 				return nil
 			})
@@ -278,15 +374,16 @@ func Test_NewCmdLogin(t *testing.T) {
 
 			cmd.SetArgs(argv)
 			cmd.SetIn(&bytes.Buffer{})
-			cmd.SetOut(&bytes.Buffer{})
-			cmd.SetErr(&bytes.Buffer{})
+			stderr := &bytes.Buffer{}
+			cmd.SetOut(stderr)
+			cmd.SetErr(stderr)
 
 			_, err = cmd.ExecuteC()
 			if tt.wantsErr {
-				assert.Error(t, err)
+				require.Error(t, err)
 				return
 			}
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			assert.Equal(t, tt.wants.Token, gotOpts.Token)
 			assert.Equal(t, tt.wants.Hostname, gotOpts.Hostname)
@@ -294,21 +391,28 @@ func Test_NewCmdLogin(t *testing.T) {
 			assert.Equal(t, tt.wants.Interactive, gotOpts.Interactive)
 			assert.Equal(t, tt.wants.Scopes, gotOpts.Scopes)
 			assert.Equal(t, tt.wants.Clipboard, gotOpts.Clipboard)
+			assert.Equal(t, tt.wants.Expiring, gotOpts.Expiring)
+			assert.Equal(t, tt.wantStderr, stderr.String())
 		})
 	}
 }
 
 func Test_loginRun_nontty(t *testing.T) {
 	tests := []struct {
-		name            string
-		opts            *LoginOptions
-		env             map[string]string
-		httpStubs       func(*httpmock.Registry)
-		cfgStubs        func(*testing.T, gh.Config)
-		wantHosts       string
-		wantErr         string
-		wantStderr      string
-		wantSecureToken string
+		name                    string
+		opts                    *LoginOptions
+		env                     map[string]string
+		httpStubs               func(*httpmock.Registry)
+		cfgStubs                func(*testing.T, gh.Config)
+		expiringCredentialsCfg  string
+		authResult              *authflow.AuthResult
+		wantRequestRefreshToken *bool
+		wantOAuthScopes         string
+		wantHosts               string
+		wantErr                 string
+		wantStderr              string
+		wantSecureToken         string
+		wantRefreshToken        string
 	}{
 		{
 			name: "insecure with token",
@@ -461,6 +565,137 @@ func Test_loginRun_nontty(t *testing.T) {
             `),
 			wantSecureToken: "newUserToken",
 		},
+		{
+			name: "--no-expiring=false overrides disabled configuration",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(true),
+			},
+			expiringCredentialsCfg:  "disabled",
+			wantRequestRefreshToken: new(true),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:      "✓ Authentication complete.\n! Host did not issue an expiring refreshable token\n✓ Logged in as monalisa\n",
+			wantSecureToken: "xyz456",
+		},
+		{
+			name: "--no-expiring overrides enabled configuration",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+				Expiring: new(false),
+			},
+			expiringCredentialsCfg:  "enabled",
+			wantRequestRefreshToken: new(false),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:      "✓ Authentication complete.\n✓ Logged in as monalisa\n",
+			wantSecureToken: "xyz456",
+		},
+		{
+			name: "default requests a refresh token but accepts a non-expiring token",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+			},
+			wantRequestRefreshToken: new(true),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:      "✓ Authentication complete.\n! Host did not issue an expiring refreshable token\n✓ Logged in as monalisa\n",
+			wantSecureToken: "xyz456",
+		},
+		{
+			name: "default stores a refreshable credential",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+			},
+			authResult: &authflow.AuthResult{
+				Token:    "xyz456",
+				Username: "monalisa",
+				Refreshable: &gh.Credential{
+					Token:                 "xyz456",
+					RefreshToken:          "ghr_refresh",
+					ExpiresAt:             new(time.Date(2030, 1, 1, 8, 0, 0, 0, time.UTC)),
+					RefreshTokenExpiresAt: new(time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)),
+				},
+			},
+			wantRequestRefreshToken: new(true),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:       "✓ Authentication complete.\n✓ Received expiring refreshable token\n✓ Logged in as monalisa\n",
+			wantRefreshToken: "ghr_refresh",
+		},
+		{
+			name: "enabled configuration requests a refresh token",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+			},
+			expiringCredentialsCfg:  "enabled",
+			wantRequestRefreshToken: new(true),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:      "✓ Authentication complete.\n! Host did not issue an expiring refreshable token\n✓ Logged in as monalisa\n",
+			wantSecureToken: "xyz456",
+		},
+		{
+			name: "configured expiring credentials fall back on GHES before 3.23",
+			opts: &LoginOptions{
+				Hostname:  "github.example.com",
+				Clipboard: new(false),
+			},
+			expiringCredentialsCfg: "enabled",
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.WithHost(httpmock.REST("GET", "api/v3/meta"), "github.example.com"),
+					httpmock.JSONResponse(map[string]string{"installed_version": "3.19.0"}))
+			},
+			wantOAuthScopes: "repo read:org gist",
+			wantHosts:       "github.example.com:\n    users:\n        monalisa:\n    user: monalisa\n",
+			wantSecureToken: "xyz456",
+			wantStderr: heredoc.Doc(`
+                ! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead.
+
+                ! First copy your one-time code: CODE
+                Open this URL to continue in your web browser: https://github.example.com/login/device
+                ✓ Authentication complete.
+                ! Host did not issue an expiring refreshable token
+                ✓ Logged in as monalisa
+            `),
+		},
+		{
+			name: "disabled configuration does not request a refresh token",
+			opts: &LoginOptions{
+				Hostname: "github.com",
+			},
+			expiringCredentialsCfg:  "disabled",
+			wantRequestRefreshToken: new(false),
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                    user: monalisa
+            `),
+			wantStderr:      "✓ Authentication complete.\n✓ Logged in as monalisa\n",
+			wantSecureToken: "xyz456",
+		},
 	}
 
 	for _, tt := range tests {
@@ -470,12 +705,26 @@ func Test_loginRun_nontty(t *testing.T) {
 			ios.SetStdoutTTY(false)
 			tt.opts.IO = ios
 
-			cfg, readConfigs := config.NewIsolatedTestConfig(t)
+			cfg, readConfigs := config.NewIsolatedTestConfig(t, "")
 			if tt.cfgStubs != nil {
 				tt.cfgStubs(t, cfg)
 			}
+			if tt.expiringCredentialsCfg != "" {
+				cfg.Set("", "expiring_credentials", tt.expiringCredentialsCfg)
+			}
 			tt.opts.Config = func() (gh.Config, error) {
 				return cfg, nil
+			}
+
+			var gotRequestRefreshToken *bool
+			if tt.wantRequestRefreshToken != nil {
+				tt.opts.AuthFlow = func(_ *http.Client, _ string, _ *iostreams.IOStreams, _ string, _ []string, _ bool, _ browser.Browser, _ bool, requestRefreshToken bool) (*authflow.AuthResult, error) {
+					gotRequestRefreshToken = &requestRefreshToken
+					if tt.authResult != nil {
+						return tt.authResult, nil
+					}
+					return &authflow.AuthResult{Token: "xyz456", Username: "monalisa"}, nil
+				}
 			}
 
 			reg := &httpmock.Registry{}
@@ -483,12 +732,41 @@ func Test_loginRun_nontty(t *testing.T) {
 			tt.opts.HttpClient = func() (*http.Client, error) {
 				return &http.Client{Transport: reg}, nil
 			}
+			tt.opts.PlainHttpClient = func() (*http.Client, error) {
+				return &http.Client{Transport: reg}, nil
+			}
 			if tt.httpStubs != nil {
 				tt.httpStubs(reg)
+			}
+			if tt.wantOAuthScopes != "" {
+				reg.Register(
+					httpmock.WithHost(httpmock.REST("POST", "login/device/code"), tt.opts.Hostname),
+					func(req *http.Request) (*http.Response, error) {
+						require.NoError(t, req.ParseForm())
+						assert.Equal(t, tt.wantOAuthScopes, req.Form.Get("scope"))
+						return httpmock.JSONResponse(map[string]any{
+							"device_code":      "DEVICE",
+							"user_code":        "CODE",
+							"verification_uri": "https://github.example.com/login/device",
+							"expires_in":       600,
+							"interval":         1,
+						})(req)
+					})
+				reg.Register(
+					httpmock.WithHost(httpmock.REST("POST", "login/oauth/access_token"), tt.opts.Hostname),
+					httpmock.JSONResponse(map[string]string{"access_token": "xyz456", "token_type": "bearer"}))
+				reg.Register(
+					httpmock.WithHost(httpmock.GraphQL("query"), tt.opts.Hostname),
+					httpmock.StringResponse(`{"data":{"viewer":{"login":"monalisa"}}}`))
 			}
 
 			for k, v := range tt.env {
 				t.Setenv(k, v)
+			}
+
+			tt.opts.helperConfig = &gitcredentials.FakeHelperConfig{
+				SelfExecutablePath: "/path/to/gh",
+				Helpers:            map[string]gitcredentials.Helper{},
 			}
 
 			_, restoreRun := run.Stub()
@@ -496,9 +774,14 @@ func Test_loginRun_nontty(t *testing.T) {
 
 			err := loginRun(tt.opts)
 			if tt.wantErr != "" {
-				assert.EqualError(t, err, tt.wantErr)
+				require.EqualError(t, err, tt.wantErr)
 			} else {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+			}
+
+			if tt.wantRequestRefreshToken != nil {
+				require.NotNil(t, gotRequestRefreshToken, "expected the auth flow to be invoked")
+				assert.Equal(t, *tt.wantRequestRefreshToken, *gotRequestRefreshToken)
 			}
 
 			mainBuf := bytes.Buffer{}
@@ -510,6 +793,12 @@ func Test_loginRun_nontty(t *testing.T) {
 			assert.Equal(t, tt.wantStderr, stderr.String())
 			assert.Equal(t, tt.wantHosts, hostsBuf.String())
 			assert.Equal(t, tt.wantSecureToken, secureToken)
+			if tt.wantRefreshToken != "" {
+				credential, err := cfg.Authentication().TokenForUser(tt.opts.Hostname, "monalisa")
+				require.NoError(t, err)
+				assert.Equal(t, tt.authResult.Token, credential.Token)
+				assert.Equal(t, tt.wantRefreshToken, credential.RefreshToken)
+			}
 		})
 	}
 }
@@ -555,10 +844,6 @@ func Test_loginRun_Survey(t *testing.T) {
 					return -1, prompter.NoSuchPromptErr(prompt)
 				}
 			},
-			runStubs: func(rs *run.CommandStubber) {
-				rs.Register(`git config credential\.https:/`, 1, "")
-				rs.Register(`git config credential\.helper`, 1, "")
-			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(httpmock.REST("GET", "api/v3/"), httpmock.ScopesResponder("repo,read:org"))
 				reg.Register(
@@ -598,10 +883,6 @@ func Test_loginRun_Survey(t *testing.T) {
 					return "brad.vickers", nil
 				}
 			},
-			runStubs: func(rs *run.CommandStubber) {
-				rs.Register(`git config credential\.https:/`, 1, "")
-				rs.Register(`git config credential\.helper`, 1, "")
-			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(httpmock.REST("GET", "api/v3/"), httpmock.ScopesResponder("repo,read:org,read:public_key"))
 				reg.Register(
@@ -637,10 +918,6 @@ func Test_loginRun_Survey(t *testing.T) {
 					}
 					return -1, prompter.NoSuchPromptErr(prompt)
 				}
-			},
-			runStubs: func(rs *run.CommandStubber) {
-				rs.Register(`git config credential\.https:/`, 1, "")
-				rs.Register(`git config credential\.helper`, 1, "")
 			},
 			wantErrOut: regexp.MustCompile("Tip: you can generate a Personal Access Token here https://github.com/settings/tokens"),
 		},
@@ -691,10 +968,6 @@ func Test_loginRun_Survey(t *testing.T) {
 					return -1, prompter.NoSuchPromptErr(prompt)
 				}
 			},
-			runStubs: func(rs *run.CommandStubber) {
-				rs.Register(`git config credential\.https:/`, 1, "")
-				rs.Register(`git config credential\.helper`, 1, "")
-			},
 			wantHosts: heredoc.Doc(`
                 github.com:
                     git_protocol: https
@@ -726,10 +999,6 @@ func Test_loginRun_Survey(t *testing.T) {
 			cfgStubs: func(t *testing.T, c gh.Config) {
 				_, err := c.Authentication().Login("github.com", "monalisa", "abc123", "https", false)
 				require.NoError(t, err)
-			},
-			runStubs: func(rs *run.CommandStubber) {
-				rs.Register(`git config credential\.https:/`, 1, "")
-				rs.Register(`git config credential\.helper`, 1, "")
 			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(httpmock.REST("GET", ""), httpmock.ScopesResponder("repo,read:org"))
@@ -763,7 +1032,7 @@ func Test_loginRun_Survey(t *testing.T) {
 
 			tt.opts.IO = ios
 
-			cfg, readConfigs := config.NewIsolatedTestConfig(t)
+			cfg, readConfigs := config.NewIsolatedTestConfig(t, "")
 			if tt.cfgStubs != nil {
 				tt.cfgStubs(t, cfg)
 			}
@@ -773,6 +1042,9 @@ func Test_loginRun_Survey(t *testing.T) {
 
 			reg := &httpmock.Registry{}
 			tt.opts.HttpClient = func() (*http.Client, error) {
+				return &http.Client{Transport: reg}, nil
+			}
+			tt.opts.PlainHttpClient = func() (*http.Client, error) {
 				return &http.Client{Transport: reg}, nil
 			}
 			if tt.httpStubs != nil {
@@ -797,6 +1069,11 @@ func Test_loginRun_Survey(t *testing.T) {
 			tt.opts.Prompter = pm
 
 			tt.opts.GitClient = &git.Client{GitPath: "some/path/git"}
+
+			tt.opts.helperConfig = &gitcredentials.FakeHelperConfig{
+				SelfExecutablePath: "/path/to/gh",
+				Helpers:            map[string]gitcredentials.Helper{},
+			}
 
 			rs, restoreRun := run.Stub()
 			defer restoreRun(t)

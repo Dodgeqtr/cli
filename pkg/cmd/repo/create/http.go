@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/shurcooL/githubv4"
 )
 
@@ -17,6 +18,7 @@ type repoCreateInput struct {
 	HomepageURL          string
 	Description          string
 	Visibility           string
+	HashAlgorithm        string
 	OwnerLogin           string
 	TeamSlug             string
 	TemplateRepositoryID string
@@ -33,6 +35,7 @@ type createRepositoryInputV3 struct {
 	Name              string `json:"name"`
 	HomepageURL       string `json:"homepage,omitempty"`
 	Description       string `json:"description,omitempty"`
+	HashAlgorithm     string `json:"hash_algorithm,omitempty"`
 	IsPrivate         bool   `json:"private"`
 	Visibility        string `json:"visibility,omitempty"`
 	TeamID            uint64 `json:"team_id,omitempty"`
@@ -119,7 +122,7 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 			}
 		}
 
-		variables := map[string]interface{}{
+		variables := map[string]any{
 			"input": cloneTemplateRepositoryInput{
 				Name:               input.Name,
 				Description:        input.Description,
@@ -147,7 +150,7 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 		}
 
 		if !input.HasWikiEnabled || !input.HasIssuesEnabled || input.HomepageURL != "" {
-			updateVariables := map[string]interface{}{
+			updateVariables := map[string]any{
 				"input": updateRepositoryInput{
 					RepositoryID:     response.CloneTemplateRepository.Repository.ID,
 					HasWikiEnabled:   input.HasWikiEnabled,
@@ -172,11 +175,24 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 		return api.InitRepoHostname(&response.CloneTemplateRepository.Repository, hostname), nil
 	}
 
-	if input.GitIgnoreTemplate != "" || input.LicenseTemplate != "" || input.InitReadme {
+	if input.HashAlgorithm != "" || input.GitIgnoreTemplate != "" || input.LicenseTemplate != "" || input.InitReadme {
+		// POST /user/repos always creates the repository for the authenticated user, so an explicit personal owner
+		// must be that user. Otherwise the repository would silently be created under a different account.
+		if input.OwnerLogin != "" && !isOrg {
+			login, err := api.CurrentLoginName(apiClient, hostname)
+			if err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(login, input.OwnerLogin) {
+				return nil, fmt.Errorf("cannot create a repository for %s: repositories can only be created for the authenticated user or an organization", input.OwnerLogin)
+			}
+		}
+
 		inputv3 := createRepositoryInputV3{
 			Name:              input.Name,
 			HomepageURL:       input.HomepageURL,
 			Description:       input.Description,
+			HashAlgorithm:     input.HashAlgorithm,
 			IsPrivate:         strings.EqualFold(input.Visibility, "PRIVATE"),
 			TeamID:            teamIDv3,
 			HasIssuesEnabled:  input.HasIssuesEnabled,
@@ -186,9 +202,15 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 			InitReadme:        input.InitReadme,
 		}
 
-		path := "user/repos"
+		path, err := safeurl.JoinPath("user", "repos")
+		if err != nil {
+			return nil, err
+		}
 		if isOrg {
-			path = fmt.Sprintf("orgs/%s/repos", input.OwnerLogin)
+			path, err = safeurl.JoinPath("orgs", input.OwnerLogin, "repos")
+			if err != nil {
+				return nil, err
+			}
 			inputv3.Visibility = strings.ToLower(input.Visibility)
 		}
 
@@ -211,7 +233,7 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 		}
 	}
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"input": createRepositoryInput{
 			Name:             input.Name,
 			Description:      input.Description,
@@ -254,7 +276,11 @@ func (r *ownerResponse) IsOrganization() bool {
 
 func resolveOwner(client *api.Client, hostname, orgName string) (*ownerResponse, error) {
 	var response ownerResponse
-	err := client.REST(hostname, "GET", fmt.Sprintf("users/%s", orgName), nil, &response)
+	u, err := safeurl.JoinPath("users", orgName)
+	if err != nil {
+		return nil, err
+	}
+	err = client.REST(hostname, "GET", u.String(), nil, &response)
 	return &response, err
 }
 
@@ -268,14 +294,18 @@ type teamResponse struct {
 
 func resolveOrganizationTeam(client *api.Client, hostname, orgName, teamSlug string) (*teamResponse, error) {
 	var response teamResponse
-	err := client.REST(hostname, "GET", fmt.Sprintf("orgs/%s/teams/%s", orgName, teamSlug), nil, &response)
+	u, err := safeurl.JoinPath("orgs", orgName, "teams", teamSlug)
+	if err != nil {
+		return nil, err
+	}
+	err = client.REST(hostname, "GET", u.String(), nil, &response)
 	return &response, err
 }
 
 func listTemplateRepositories(client *http.Client, hostname, owner string) ([]api.Repository, error) {
 	ownerConnection := "repositoryOwner(login: $owner)"
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"perPage": githubv4.Int(100),
 		"owner":   githubv4.String(owner),
 	}
