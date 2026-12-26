@@ -12,6 +12,7 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/tableprinter"
 	"github.com/cli/cli/v2/internal/text"
@@ -48,6 +49,10 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 			When an extension is executed, gh will check for new versions once every 24 hours and display
 			an upgrade notice. See %[1]sgh help environment%[1]s for information on disabling extension notices.
+
+			Extensions are not verified, signed, or endorsed by GitHub. When you install or upgrade
+  			an extension, you are trusting its publisher. It is your responsibility to review the
+  			source and provenance of any extension before use.
 
 			For the list of available extensions, see <https://github.com/topics/gh-extension>.
 		`, "`"),
@@ -164,7 +169,8 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 					query.Qualifiers = qualifiers
 
 					host, _ := cfg.Authentication().DefaultHost()
-					searcher := search.NewSearcher(client, host)
+					detector := featuredetection.NewDetector(client, host)
+					searcher := search.NewSearcher(client, host, detector)
 
 					if webMode {
 						url := searcher.URL(query)
@@ -352,8 +358,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 						}
 
 						err = m.InstallLocal(wd)
-						var ErrExtensionExecutableNotFound *ErrExtensionExecutableNotFound
-						if errors.As(err, &ErrExtensionExecutableNotFound) {
+						if ErrExtensionExecutableNotFound, ok := errors.AsType[*ErrExtensionExecutableNotFound](err); ok {
 							cs := io.ColorScheme()
 							if io.IsStdoutTTY() {
 								fmt.Fprintf(io.ErrOut, "%s %s", cs.WarningIcon(), ErrExtensionExecutableNotFound.Error())
@@ -413,6 +418,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 			}
 			cmd.Flags().BoolVar(&forceFlag, "force", false, "Force upgrade extension, or ignore if latest already installed")
 			cmd.Flags().StringVar(&pinFlag, "pin", "", "Pin extension to a release tag or commit ref")
+			cmdutil.DisableAuthCheck(cmd)
 			return cmd
 		}(),
 		func() *cobra.Command {
@@ -451,9 +457,10 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 			return cmd
 		}(),
 		&cobra.Command{
-			Use:   "remove <name>",
-			Short: "Remove an installed extension",
-			Args:  cobra.ExactArgs(1),
+			Use:     "remove <name>",
+			Short:   "Remove an installed extension",
+			Aliases: []string{"uninstall"},
+			Args:    cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				extName := normalizeExtensionSelector(args[0])
 				if err := m.Remove(extName); err != nil {
@@ -475,7 +482,8 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				Long: heredoc.Docf(`
 					This command will take over your terminal and run a fully interactive
 					interface for browsing, adding, and removing gh extensions. A terminal
-					width greater than 100 columns is recommended.
+					width greater than 100 columns is recommended. Narrow terminals
+					automatically use a single-column layout.
 
 					To learn how to control this interface, press %[1]s?%[1]s after running to see
 					the help text.
@@ -507,7 +515,8 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 						return err
 					}
 
-					searcher := search.NewSearcher(api.NewCachedHTTPClient(client, time.Hour*24), host)
+					detector := featuredetection.NewDetector(client, host)
+					searcher := search.NewSearcher(api.NewCachedHTTPClient(client, time.Hour*24), host, detector)
 
 					gc.Stderr = gio.Discard
 
@@ -568,6 +577,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				return extName, extensions.ExtTemplateType(extTmplType), err
 			}
 			var flagType string
+			var hashAlgorithm string
 			cmd := &cobra.Command{
 				Use:   "create [<name>]",
 				Short: "Create a new extension",
@@ -583,6 +593,9 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 					# Create a non-Go precompiled extension
 					$ gh extension create --precompiled=other foobar
+
+					# Create an extension whose git repository uses SHA-256 object IDs
+					$ gh extension create --hash-algorithm sha256 foobar
 				`),
 				Args: cobra.MaximumNArgs(1),
 				RunE: func(cmd *cobra.Command, args []string) error {
@@ -622,7 +635,12 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 					cs := io.ColorScheme()
 
 					commitIcon := cs.SuccessIcon()
-					if err := m.Create(fullName, tmplType); err != nil {
+					var createOpts []extensions.CreateOption
+					if hashAlgorithm != "" {
+						// The enum flag accepts any letter case, but git only accepts lowercase names.
+						createOpts = append(createOpts, extensions.WithHashAlgorithm(strings.ToLower(hashAlgorithm)))
+					}
+					if err := m.Create(fullName, tmplType, createOpts...); err != nil {
 						if errors.Is(err, ErrInitialCommitFailed) {
 							commitIcon = cs.FailureIcon()
 						} else {
@@ -675,6 +693,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				},
 			}
 			cmd.Flags().StringVar(&flagType, "precompiled", "", "Create a precompiled extension. Possible values: go, other")
+			cmdutil.StringEnumFlag(cmd, &hashAlgorithm, "hash-algorithm", "", "", []string{"sha1", "sha256"}, "Git object hash algorithm for the extension repository")
 			return cmd
 		}(),
 	)

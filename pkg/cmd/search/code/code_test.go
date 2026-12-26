@@ -7,6 +7,7 @@ import (
 
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -326,7 +327,7 @@ func TestCodeRun(t *testing.T) {
 		{
 			name: "converts filename and extension qualifiers for github.com web search",
 			opts: &CodeOptions{
-				Config: func() (gh.Config, error) { return config.NewBlankConfig(), nil },
+				Config: func() (gh.Config, error) { return config.NewMockConfig(), nil },
 				Query: search.Query{
 					Keywords: []string{"map"},
 					Kind:     "code",
@@ -336,7 +337,7 @@ func TestCodeRun(t *testing.T) {
 						Extension: "go",
 					},
 				},
-				Searcher: search.NewSearcher(nil, "github.com"),
+				Searcher: search.NewSearcher(nil, "github.com", &fd.DisabledDetectorMock{}),
 				WebMode:  true,
 			},
 			wantBrowse: "https://github.com/search?q=map+path%3Atesting.go&type=code",
@@ -344,7 +345,7 @@ func TestCodeRun(t *testing.T) {
 		{
 			name: "properly handles extension with dot prefix when converting to path qualifier",
 			opts: &CodeOptions{
-				Config: func() (gh.Config, error) { return config.NewBlankConfig(), nil },
+				Config: func() (gh.Config, error) { return config.NewMockConfig(), nil },
 				Query: search.Query{
 					Keywords: []string{"map"},
 					Kind:     "code",
@@ -354,7 +355,7 @@ func TestCodeRun(t *testing.T) {
 						Extension: ".cpp",
 					},
 				},
-				Searcher: search.NewSearcher(nil, "github.com"),
+				Searcher: search.NewSearcher(nil, "github.com", &fd.DisabledDetectorMock{}),
 				WebMode:  true,
 			},
 			wantBrowse: "https://github.com/search?q=map+path%3Atesting.cpp&type=code",
@@ -381,7 +382,7 @@ func TestCodeRun(t *testing.T) {
 						Extension: "go",
 					},
 				},
-				Searcher: search.NewSearcher(nil, "example.com"),
+				Searcher: search.NewSearcher(nil, "example.com", &fd.DisabledDetectorMock{}),
 				WebMode:  true,
 			},
 			wantBrowse: "https://example.com/search?q=map+extension%3Ago+filename%3Atesting&type=code",
@@ -407,6 +408,63 @@ func TestCodeRun(t *testing.T) {
 			assert.Equal(t, tt.wantStdout, stdout.String())
 			assert.Equal(t, tt.wantStderr, stderr.String())
 			browser.Verify(t, tt.wantBrowse)
+		})
+	}
+}
+
+func TestFormatMatch(t *testing.T) {
+	const (
+		hl    = "\x1b[0;30;43m"
+		reset = "\x1b[0m"
+	)
+	tests := []struct {
+		name     string
+		fragment string
+		matches  []search.Match
+		want     []string
+	}{
+		{
+			name:     "match ending mid-line",
+			fragment: "foo bar baz",
+			matches:  []search.Match{{Indices: []int{4, 7}}},
+			want:     []string{"foo " + hl + "bar" + reset + " baz"},
+		},
+		{
+			name:     "match ending at newline",
+			fragment: "foo bar\nbaz",
+			matches:  []search.Match{{Indices: []int{4, 7}}},
+			want:     []string{"foo " + hl + "bar" + reset},
+		},
+		{
+			name:     "match ending at end of fragment",
+			fragment: "foo bar",
+			matches:  []search.Match{{Indices: []int{4, 7}}},
+			want:     []string{"foo " + hl + "bar" + reset},
+		},
+		{
+			name:     "match spanning newline",
+			fragment: "foo bar\nbaz qux",
+			matches:  []search.Match{{Indices: []int{4, 11}}},
+			want:     []string{"foo " + hl + "bar" + reset},
+		},
+		{
+			name:     "closed match is not reset again at newline",
+			fragment: "foo bar  \nbaz",
+			matches:  []search.Match{{Indices: []int{0, 3}}},
+			want:     []string{hl + "foo" + reset + " bar  "},
+		},
+		{
+			name:     "matches on multiple lines",
+			fragment: "foo\nbar\nbaz",
+			matches:  []search.Match{{Indices: []int{0, 3}}, {Indices: []int{8, 11}}},
+			want:     []string{hl + "foo" + reset, hl + "baz" + reset},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ios.SetColorEnabled(true)
+			assert.Equal(t, tt.want, formatMatch(tt.fragment, tt.matches, ios))
 		})
 	}
 }

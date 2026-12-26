@@ -28,7 +28,7 @@ func Set(service, user, secret string) error {
 	select {
 	case err := <-ch:
 		return err
-	case <-time.After(3 * time.Second):
+	case <-time.After(60 * time.Second):
 		return &TimeoutError{"timeout while trying to set secret in keyring"}
 	}
 }
@@ -53,12 +53,12 @@ func Get(service, user string) (string, error) {
 			return "", ErrNotFound
 		}
 		return res.val, res.err
-	case <-time.After(3 * time.Second):
+	case <-time.After(60 * time.Second):
 		return "", &TimeoutError{"timeout while trying to get secret from keyring"}
 	}
 }
 
-// Delete secret from keyring.
+// Delete secret from keyring. It returns ErrNotFound when there is no such secret.
 func Delete(service, user string) error {
 	ch := make(chan error, 1)
 	go func() {
@@ -67,8 +67,11 @@ func Delete(service, user string) error {
 	}()
 	select {
 	case err := <-ch:
+		if errors.Is(err, keyring.ErrNotFound) {
+			return ErrNotFound
+		}
 		return err
-	case <-time.After(3 * time.Second):
+	case <-time.After(60 * time.Second):
 		return &TimeoutError{"timeout while trying to delete secret from keyring"}
 	}
 }

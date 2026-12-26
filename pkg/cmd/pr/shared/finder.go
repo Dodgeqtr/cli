@@ -103,6 +103,8 @@ type FindOptions struct {
 	// States lists the possible PR states to scope the PR-for-branch lookup to.
 	States []string
 
+	DisableProgress bool
+
 	Detector fd.Detector
 }
 
@@ -112,7 +114,7 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 		return nil, nil, errors.New("Find error: no fields specified")
 	}
 
-	if repo, prNumber, err := ParseURL(opts.Selector); err == nil {
+	if repo, prNumber, _, err := ParseURL(opts.Selector); err == nil {
 		f.prNumber = prNumber
 		f.baseRefRepo = repo
 	}
@@ -196,26 +198,26 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 		return nil, nil, err
 	}
 
+	// TODO: Decouple the PR finder from IO
 	// TODO(josebalius): Should we be guarding here?
-	if f.progress != nil {
+	if !opts.DisableProgress && f.progress != nil {
 		f.progress.StartProgressIndicator()
 		defer f.progress.StopProgressIndicator()
 	}
 
 	fields := set.NewStringSet()
 	fields.AddValues(opts.Fields)
-	numberFieldOnly := fields.Len() == 1 && fields.Contains("number")
 	fields.AddValues([]string{"id", "number"}) // for additional preload queries below
 
 	if fields.Contains("isInMergeQueue") || fields.Contains("isMergeQueueEnabled") {
 		if opts.Detector == nil {
-			cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-			opts.Detector = fd.NewDetector(cachedClient, f.baseRefRepo.RepoHost())
+			opts.Detector = fd.NewCachedDetector(httpClient, f.baseRefRepo.RepoHost(), time.Hour*24)
 		}
 		prFeatures, err := opts.Detector.PullRequestFeatures()
 		if err != nil {
 			return nil, nil, err
 		}
+		// TODO mergeQueueCleanup
 		if !prFeatures.MergeQueue {
 			fields.Remove("isInMergeQueue")
 			fields.Remove("isMergeQueueEnabled")
@@ -233,8 +235,7 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 	// When removing this, remember to remove `projectCards` from the list of default fields in pr/view.go
 	if fields.Contains("projectCards") {
 		if opts.Detector == nil {
-			cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-			opts.Detector = fd.NewDetector(cachedClient, f.baseRefRepo.RepoHost())
+			opts.Detector = fd.NewCachedDetector(httpClient, f.baseRefRepo.RepoHost(), time.Hour*24)
 		}
 
 		if opts.Detector.ProjectsV1() == gh.ProjectsV1Unsupported {
@@ -244,11 +245,6 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 
 	var pr *api.PullRequest
 	if f.prNumber > 0 {
-		// If we have a PR number, let's look it up
-		if numberFieldOnly {
-			// avoid hitting the API if we already have all the information
-			return &api.PullRequest{Number: f.prNumber}, f.baseRefRepo, nil
-		}
 		pr, err = findByNumber(httpClient, f.baseRefRepo, f.prNumber, fields.ToSlice())
 		if err != nil {
 			return pr, f.baseRefRepo, err
@@ -300,32 +296,59 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 	return pr, f.baseRefRepo, g.Wait()
 }
 
-var pullURLRE = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull/(\d+)`)
+var pullURLRE = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull/(\d+)(.*$)`)
 
-// ParseURL parses a pull request URL and returns the repository and pull
-// request number.
-func ParseURL(prURL string) (ghrepo.Interface, int, error) {
+// ParseURL parses a pull request URL and returns the repository, pull request
+// number, and any tailing path components. If there is no error, the returned
+// repo is not nil and will have non-empty hostname.
+func ParseURL(prURL string) (ghrepo.Interface, int, string, error) {
 	if prURL == "" {
-		return nil, 0, fmt.Errorf("invalid URL: %q", prURL)
+		return nil, 0, "", fmt.Errorf("invalid URL: %q", prURL)
 	}
 
 	u, err := url.Parse(prURL)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return nil, 0, fmt.Errorf("invalid scheme: %s", u.Scheme)
+		return nil, 0, "", fmt.Errorf("invalid scheme: %s", u.Scheme)
 	}
 
 	m := pullURLRE.FindStringSubmatch(u.Path)
 	if m == nil {
-		return nil, 0, fmt.Errorf("not a pull request URL: %s", prURL)
+		return nil, 0, "", fmt.Errorf("not a pull request URL: %s", prURL)
 	}
 
 	repo := ghrepo.NewWithHost(m[1], m[2], u.Hostname())
 	prNumber, _ := strconv.Atoi(m[3])
-	return repo, prNumber, nil
+	tail := m[4]
+	return repo, prNumber, tail, nil
+}
+
+var fullReferenceRE = regexp.MustCompile(`^(?:([^/]+)/([^/]+))#(\d+)$`)
+
+// ParseFullReference parses a short issue/pull request reference of the form
+// "owner/repo#number", where owner, repo and number are all required.
+func ParseFullReference(s string) (ghrepo.Interface, int, error) {
+	if s == "" {
+		return nil, 0, errors.New("empty reference")
+	}
+
+	m := fullReferenceRE.FindStringSubmatch(s)
+	if m == nil {
+		return nil, 0, fmt.Errorf("invalid reference: %q", s)
+	}
+
+	number, err := strconv.Atoi(m[3])
+	if err != nil {
+		return nil, 0, fmt.Errorf("invalid reference: %q; %w", s, err)
+	}
+
+	owner := m[1]
+	repo := m[2]
+
+	return ghrepo.New(owner, repo), number, nil
 }
 
 func findByNumber(httpClient *http.Client, repo ghrepo.Interface, number int, fields []string) (*api.PullRequest, error) {
@@ -342,7 +365,7 @@ func findByNumber(httpClient *http.Client, repo ghrepo.Interface, number int, fi
 		}
 	}`, api.PullRequestGraphQL(fields))
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"owner":     repo.RepoOwner(),
 		"repo":      repo.RepoName(),
 		"pr_number": number,
@@ -385,7 +408,7 @@ func findForRefs(httpClient *http.Client, prRefs PRFindRefs, stateFilters, field
 		}
 	}`, api.PullRequestGraphQL(fieldSet.ToSlice()))
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"owner":       prRefs.BaseRepo().RepoOwner(),
 		"repo":        prRefs.BaseRepo().RepoName(),
 		"headRefName": prRefs.UnqualifiedHeadRef(),
@@ -429,7 +452,7 @@ func preloadPrReviews(httpClient *http.Client, repo ghrepo.Interface, pr *api.Pu
 		} `graphql:"node(id: $id)"`
 	}
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"id":        githubv4.ID(pr.ID),
 		"endCursor": githubv4.String(pr.Reviews.PageInfo.EndCursor),
 	}
@@ -469,7 +492,7 @@ func preloadPrComments(client *http.Client, repo ghrepo.Interface, pr *api.PullR
 		} `graphql:"node(id: $id)"`
 	}
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"id":        githubv4.ID(pr.ID),
 		"endCursor": githubv4.String(pr.Comments.PageInfo.EndCursor),
 	}
@@ -509,7 +532,7 @@ func preloadPrClosingIssuesReferences(client *http.Client, repo ghrepo.Interface
 		} `graphql:"node(id: $id)"`
 	}
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"id":        githubv4.ID(pr.ID),
 		"endCursor": githubv4.String(pr.ClosingIssuesReferences.PageInfo.EndCursor),
 	}
@@ -559,7 +582,7 @@ func preloadPrChecks(client *http.Client, repo ghrepo.Interface, pr *api.PullReq
 		}
 	}`, api.StatusCheckRollupGraphQLWithoutCountByState("$endCursor"))
 
-	variables := map[string]interface{}{
+	variables := map[string]any{
 		"id": pr.ID,
 	}
 

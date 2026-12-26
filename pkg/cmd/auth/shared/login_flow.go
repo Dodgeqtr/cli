@@ -1,8 +1,7 @@
 package shared
 
 import (
-	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,8 +12,10 @@ import (
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/authflow"
 	"github.com/cli/cli/v2/internal/browser"
-	"github.com/cli/cli/v2/internal/ghinstance"
+	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/pkg/cmd/ssh-key/add"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/cli/cli/v2/pkg/ssh"
 )
@@ -23,6 +24,7 @@ const defaultSSHKeyTitle = "GitHub CLI"
 
 type iconfig interface {
 	Login(string, string, string, string, bool) (bool, error)
+	LoginRefreshable(string, string, gh.Credential, string, bool) (bool, error)
 	UsersForHost(string) []string
 }
 
@@ -30,6 +32,7 @@ type LoginOptions struct {
 	IO               *iostreams.IOStreams
 	Config           iconfig
 	HTTPClient       *http.Client
+	PlainHTTPClient  *http.Client
 	Hostname         string
 	Interactive      bool
 	Web              bool
@@ -41,8 +44,36 @@ type LoginOptions struct {
 	SecureStorage    bool
 	SkipSSHKeyPrompt bool
 	CopyToClipboard  bool
+	Expiring         bool
+
+	// ExpiringExplicitlyRequested reports that the user passed --no-expiring=false to force expiring credentials. A
+	// pasted token can never be expiring, so the paste option is suppressed only in this case. The default or a
+	// config-derived preference does not suppress paste: choosing it simply yields a non-expiring token.
+	ExpiringExplicitlyRequested bool
+
+	Telemetry ghtelemetry.InvocationRecorder
+
+	// AuthFlow is indirected so tests can stub the interactive authorization. When nil, authflow.AuthFlow is used.
+	AuthFlow func(*http.Client, string, *iostreams.IOStreams, string, []string, bool, browser.Browser, bool, bool) (*authflow.AuthResult, error)
 
 	sshContext ssh.Context
+}
+
+// ShouldCopyToClipboard resolves an explicit flag value before falling back to configuration.
+func ShouldCopyToClipboard(cfg gh.Config, flagValue *bool) bool {
+	if flagValue != nil {
+		return *flagValue
+	}
+	return cfg.Clipboard().Value == "enabled"
+}
+
+// ShouldUseExpiring resolves whether to prefer expiring credentials that gh refreshes automatically. An explicit
+// preference wins; otherwise it falls back to the expiring_credentials config setting for the host.
+func ShouldUseExpiring(cfg gh.Config, flagValue *bool, hostname string) bool {
+	if flagValue != nil {
+		return *flagValue
+	}
+	return cfg.ExpiringCredentials(hostname).Value == "enabled"
 }
 
 func Login(opts *LoginOptions) error {
@@ -50,6 +81,28 @@ func Login(opts *LoginOptions) error {
 	hostname := opts.Hostname
 	httpClient := opts.HTTPClient
 	cs := opts.IO.ColorScheme()
+
+	// Choose how to authenticate before anything that depends on expiring intent. A pasted token can never be
+	// expiring, so the effective intent is only known once the method is chosen.
+	var authMode int
+	if opts.Web || opts.ExpiringExplicitlyRequested {
+		authMode = 0
+	} else if opts.Interactive {
+		options := []string{"Login with a web browser", "Paste an authentication token"}
+		var err error
+		authMode, err = opts.Prompter.Select(
+			"How would you like to authenticate GitHub CLI?",
+			options[0],
+			options)
+		if err != nil {
+			return err
+		}
+	}
+	expiring := opts.Expiring && authMode == 0
+
+	// Begin the auth-state telemetry event. It is nil for disabled telemetry or enterprise hosts, and all event methods
+	// are nil-tolerant, so the calls below stay unconditional.
+	authEvent := BeginAuthTelemetry(opts.Telemetry, "login", hostname, expiring)
 
 	gitProtocol := strings.ToLower(opts.GitProtocol)
 	if opts.Interactive && gitProtocol == "" {
@@ -70,8 +123,20 @@ func Login(opts *LoginOptions) error {
 
 	var additionalScopes []string
 
+	// Record the selected git operations protocol for every sign-in, before any prompt.
+	authEvent.RecordGitProtocol(gitProtocol)
+
+	// Record the configured credential helper up front, before any prompt, so this telemetry is captured for every
+	// sign-in, including non-interactive and SSH flows that never reach the prompt.
+	authEvent.RecordHelperBefore(opts.CredentialFlow.DetectConfiguredHelper(hostname))
+
 	if opts.Interactive && gitProtocol == "https" {
-		if err := opts.CredentialFlow.Prompt(hostname); err != nil {
+		err := opts.CredentialFlow.Prompt(hostname, expiring)
+		if errors.Is(err, ErrExpiringSetupCredHelperCancelled) {
+			authEvent.RecordExpiringSetupCancelled(true)
+			return cmdutil.CancelError
+		}
+		if err != nil {
 			return err
 		}
 		additionalScopes = append(additionalScopes, opts.CredentialFlow.Scopes()...)
@@ -129,30 +194,22 @@ func Login(opts *LoginOptions) error {
 		}
 	}
 
-	var authMode int
-	if opts.Web {
-		authMode = 0
-	} else if opts.Interactive {
-		options := []string{"Login with a web browser", "Paste an authentication token"}
-		var err error
-		authMode, err = opts.Prompter.Select(
-			"How would you like to authenticate GitHub CLI?",
-			options[0],
-			options)
-		if err != nil {
-			return err
-		}
-	}
-
 	var authToken string
 	var username string
+	var refreshableCredential *gh.Credential
 
 	if authMode == 0 {
-		var err error
-		authToken, username, err = authflow.AuthFlow(hostname, opts.IO, "", append(opts.Scopes, additionalScopes...), opts.Interactive, opts.Browser, opts.CopyToClipboard)
+		authFlow := opts.AuthFlow
+		if authFlow == nil {
+			authFlow = authflow.AuthFlow
+		}
+		result, err := authFlow(opts.PlainHTTPClient, hostname, opts.IO, "", append(opts.Scopes, additionalScopes...), opts.Interactive, opts.Browser, opts.CopyToClipboard, expiring)
 		if err != nil {
 			return fmt.Errorf("failed to authenticate via web browser: %w", err)
 		}
+		authToken = result.Token
+		username = result.Username
+		refreshableCredential = result.Refreshable
 		fmt.Fprintf(opts.IO.ErrOut, "%s Authentication complete.\n", cs.SuccessIcon())
 	} else {
 		minimumScopes := append([]string{"repo", "read:org"}, additionalScopes...)
@@ -171,6 +228,10 @@ func Login(opts *LoginOptions) error {
 			return fmt.Errorf("error validating token: %w", err)
 		}
 	}
+
+	// Record the server's issuance outcome as soon as the auth flow returns. It is independent of local persistence, so
+	// a later storage failure must not hide that an expiring, refreshable token was issued.
+	authEvent.RecordExpiringReceived(refreshableCredential != nil)
 
 	if username == "" {
 		var err error
@@ -194,7 +255,13 @@ func Login(opts *LoginOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Configured git protocol\n", cs.SuccessIcon())
 	}
 
-	insecureStorageUsed, err := cfg.Login(hostname, username, authToken, gitProtocol, opts.SecureStorage)
+	var insecureStorageUsed bool
+	var err error
+	if refreshableCredential != nil {
+		insecureStorageUsed, err = cfg.LoginRefreshable(hostname, username, *refreshableCredential, gitProtocol, opts.SecureStorage)
+	} else {
+		insecureStorageUsed, err = cfg.Login(hostname, username, authToken, gitProtocol, opts.SecureStorage)
+	}
 	if err != nil {
 		return err
 	}
@@ -202,12 +269,37 @@ func Login(opts *LoginOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Authentication credentials saved in plain text\n", cs.Yellow("!"))
 	}
 
+	authEvent.RecordStorage(insecureStorageUsed)
+
+	// Record success as soon as the credential is persisted. The git credential-helper setup and SSH key upload below
+	// are separate side effects whose failure must not retract a credential that was already stored successfully.
+	authEvent.RecordSuccess()
+
+	// Expiring tokens are a preference, not a guarantee: the server decides based on its own and the OAuth app
+	// configuration, so it may issue a refreshable token without being asked or a non-expiring one despite the request.
+	switch {
+	case refreshableCredential != nil && !expiring:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Host issues expiring refreshable token\n", cs.WarningIcon())
+	case refreshableCredential != nil:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Received expiring refreshable token\n", cs.SuccessIcon())
+	case expiring:
+		fmt.Fprintf(opts.IO.ErrOut, "%s Host did not issue an expiring refreshable token\n", cs.WarningIcon())
+	}
+
 	if opts.CredentialFlow.ShouldSetup() {
-		err := opts.CredentialFlow.Setup(hostname, username, authToken)
+		warning, err := opts.CredentialFlow.Setup(hostname, username, authToken, refreshableCredential != nil)
 		if err != nil {
 			return err
 		}
+		if warning != "" {
+			fmt.Fprintf(opts.IO.ErrOut, "%s %s\n", cs.WarningIcon(), warning)
+		}
 	}
+
+	// Record the final helper state for every sign-in. For non-interactive and SSH flows no setup runs, so this equals
+	// the before value (gh observed the helper and changed nothing); for interactive HTTPS it reflects any setup. It is
+	// derived from the flow's decisions rather than re-reading git configuration.
+	authEvent.RecordHelperAfter(opts.CredentialFlow.ResultingHelperCategory())
 
 	if keyToUpload != "" {
 		uploaded, err := sshKeyUpload(httpClient, hostname, keyToUpload, keyTitle)
@@ -248,33 +340,21 @@ func sshKeyUpload(httpClient *http.Client, hostname, keyFile string, title strin
 	return add.SSHKeyUpload(httpClient, hostname, f, title)
 }
 
-func GetCurrentLogin(httpClient httpClient, hostname, authToken string) (string, error) {
-	query := `query UserCurrent{viewer{login}}`
-	reqBody, err := json.Marshal(map[string]interface{}{"query": query})
+// GetCurrentLogin returns the login of the user the token belongs to.
+//
+// The token is passed explicitly because this runs before the token is stored in config, so
+// the transport has nothing to attach. The transport only sets Authorization when it is
+// absent, so the header set here wins.
+func GetCurrentLogin(httpClient *http.Client, hostname, authToken string) (string, error) {
+	var result struct{ Viewer struct{ Login string } }
+
+	// TODO(api-client-rollout)
+	// This line of code is part of a mechanical roll out of the api client.
+	// As a follow up, consider whether the api client can be injected to this call site, rather than constructed
+	err := api.NewClientFromHTTP(httpClient).GraphQL(hostname, `query UserCurrent{viewer{login}}`, nil, &result,
+		api.WithHeader("Authorization", "token "+authToken))
 	if err != nil {
 		return "", err
 	}
-	result := struct {
-		Data struct{ Viewer struct{ Login string } }
-	}{}
-	apiEndpoint := ghinstance.GraphQLEndpoint(hostname)
-	req, err := http.NewRequest("POST", apiEndpoint, bytes.NewBuffer(reqBody))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "token "+authToken)
-	res, err := httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode > 299 {
-		return "", api.HandleHTTPError(res)
-	}
-	decoder := json.NewDecoder(res.Body)
-	err = decoder.Decode(&result)
-	if err != nil {
-		return "", err
-	}
-	return result.Data.Viewer.Login, nil
+	return result.Viewer.Login, nil
 }

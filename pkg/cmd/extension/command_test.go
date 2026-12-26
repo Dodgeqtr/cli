@@ -281,7 +281,7 @@ func TestNewCmdExtension(t *testing.T) {
 				return func(t *testing.T) {
 					calls := em.InstallLocalCalls()
 					assert.Equal(t, 1, len(calls))
-					assert.Equal(t, localExtensionTempDir, normalizeDir(calls[0].Dir))
+					assert.Equal(t, normalizeDir(localExtensionTempDir), normalizeDir(calls[0].Dir))
 				}
 			},
 		},
@@ -633,7 +633,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension interactive",
 			args: []string{"create"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -671,10 +671,51 @@ func TestNewCmdExtension(t *testing.T) {
 			`),
 		},
 		{
+			name: "create extension with arg, --hash-algorithm=SHA256",
+			args: []string{"create", "test", "--hash-algorithm", "SHA256"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+					return nil
+				}
+				return func(t *testing.T) {
+					calls := em.CreateCalls()
+					assert.Equal(t, 1, len(calls))
+					assert.Equal(t, "gh-test", calls[0].Name)
+					var got extensions.CreateOptions
+					for _, opt := range calls[0].Opts {
+						opt(&got)
+					}
+					assert.Equal(t, "sha256", got.HashAlgorithm)
+				}
+			},
+			isTTY: true,
+			wantStdout: heredoc.Doc(`
+				✓ Created directory gh-test
+				✓ Initialized git repository
+				✓ Made initial commit
+				✓ Set up extension scaffolding
+
+				gh-test is ready for development!
+
+				Next Steps
+				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
+				- run 'gh repo create' to share your extension with others
+
+				For more information on writing extensions:
+				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
+			`),
+		},
+		{
+			name:    "create extension with invalid --hash-algorithm",
+			args:    []string{"create", "test", "--hash-algorithm", "md5"},
+			wantErr: true,
+			errMsg:  "invalid argument \"md5\" for \"--hash-algorithm\" flag: valid values are {sha1|sha256}",
+		},
+		{
 			name: "create extension with arg, --precompiled=go",
 			args: []string{"create", "test", "--precompiled", "go"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -707,7 +748,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension with arg, --precompiled=other",
 			args: []string{"create", "test", "--precompiled", "other"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -739,7 +780,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension tty with argument",
 			args: []string{"create", "test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -769,7 +810,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension tty with argument commit fails",
 			args: []string{"create", "test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return ErrInitialCommitFailed
 				}
 				return func(t *testing.T) {
@@ -799,7 +840,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension notty",
 			args: []string{"create", "gh-test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -933,7 +974,7 @@ func TestNewCmdExtension(t *testing.T) {
 
 			f := cmdutil.Factory{
 				Config: func() (gh.Config, error) {
-					return config.NewBlankConfig(), nil
+					return config.NewMockConfig(), nil
 				},
 				IOStreams:        ios,
 				ExtensionManager: em,
@@ -1147,47 +1188,47 @@ func Test_checkValidExtensionWithLocalExtension(t *testing.T) {
 	}
 }
 
-func searchResults(numResults int) interface{} {
-	result := map[string]interface{}{
+func searchResults(numResults int) any {
+	result := map[string]any{
 		"incomplete_results": false,
 		"total_count":        4,
-		"items": []interface{}{
-			map[string]interface{}{
+		"items": []any{
+			map[string]any{
 				"name":        "gh-screensaver",
 				"full_name":   "vilmibm/gh-screensaver",
 				"description": "terminal animations",
-				"owner": map[string]interface{}{
+				"owner": map[string]any{
 					"login": "vilmibm",
 				},
 			},
-			map[string]interface{}{
+			map[string]any{
 				"name":        "gh-cool",
 				"full_name":   "cli/gh-cool",
 				"description": "it's just cool ok",
-				"owner": map[string]interface{}{
+				"owner": map[string]any{
 					"login": "cli",
 				},
 			},
-			map[string]interface{}{
+			map[string]any{
 				"name":        "gh-triage",
 				"full_name":   "samcoe/gh-triage",
 				"description": "helps with triage",
-				"owner": map[string]interface{}{
+				"owner": map[string]any{
 					"login": "samcoe",
 				},
 			},
-			map[string]interface{}{
+			map[string]any{
 				"name":        "gh-gei",
 				"full_name":   "github/gh-gei",
 				"description": "something something enterprise",
-				"owner": map[string]interface{}{
+				"owner": map[string]any{
 					"login": "github",
 				},
 			},
 		},
 	}
-	if len(result["items"].([]interface{})) > numResults {
-		fewerItems := result["items"].([]interface{})[0:numResults]
+	if len(result["items"].([]any)) > numResults {
+		fewerItems := result["items"].([]any)[0:numResults]
 		result["items"] = fewerItems
 	}
 	return result

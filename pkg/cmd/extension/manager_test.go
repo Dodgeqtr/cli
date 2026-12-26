@@ -29,6 +29,13 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 	if err := func(args []string) error {
+		// Dispatch tests use this marker argument to inspect the environment gh handed to
+		// the extension, rather than echoing the arguments back.
+		if len(args) > 0 && args[len(args)-1] == "print-env" {
+			fmt.Fprintf(os.Stdout, "GH_EXTENSION=%s\n", os.Getenv("GH_EXTENSION"))
+			fmt.Fprintf(os.Stdout, "GH_HELPER_INHERITED=%s\n", os.Getenv("GH_HELPER_INHERITED"))
+			return nil
+		}
 		fmt.Fprintf(os.Stdout, "%v\n", args)
 		return nil
 	}(os.Args[3:]); err != nil {
@@ -38,7 +45,7 @@ func TestHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func newTestManager(dataDir, updateDir string, client *http.Client, gitClient gitClient, ios *iostreams.IOStreams) *Manager {
+func newTestManager(dataDir, updateDir string, client *http.Client, gitClient gitClient, ios *iostreams.IOStreams, extraEnv ...string) *Manager {
 	return &Manager{
 		dataDir:   func() string { return dataDir },
 		updateDir: func() string { return updateDir },
@@ -51,10 +58,10 @@ func newTestManager(dataDir, updateDir string, client *http.Client, gitClient gi
 				cmd.Stdout = ios.Out
 				cmd.Stderr = ios.ErrOut
 			}
-			cmd.Env = []string{"GH_WANT_HELPER_PROCESS=1"}
+			cmd.Env = append([]string{"GH_WANT_HELPER_PROCESS=1"}, extraEnv...)
 			return cmd
 		},
-		config:    config.NewBlankConfig(),
+		config:    config.NewMockConfig(),
 		io:        ios,
 		client:    client,
 		gitClient: gitClient,
@@ -191,6 +198,75 @@ func TestManager_Dispatch_binary(t *testing.T) {
 	assert.Equal(t, "", stderr.String())
 }
 
+func TestManager_Dispatch_ghExtensionEnv(t *testing.T) {
+	tests := []struct {
+		name     string
+		extraEnv []string
+		wantOut  string
+	}{
+		{
+			name:    "sets GH_EXTENSION",
+			wantOut: "GH_EXTENSION=1\nGH_HELPER_INHERITED=\n",
+		},
+		{
+			name:     "preserves the rest of the environment",
+			extraEnv: []string{"GH_HELPER_INHERITED=yes"},
+			wantOut:  "GH_EXTENSION=1\nGH_HELPER_INHERITED=yes\n",
+		},
+		{
+			name:     "overrides an inherited GH_EXTENSION",
+			extraEnv: []string{"GH_EXTENSION=0", "GH_HELPER_INHERITED=yes"},
+			wantOut:  "GH_EXTENSION=1\nGH_HELPER_INHERITED=yes\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run("script extension: "+tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			updateDir := t.TempDir()
+			extDir := filepath.Join(dataDir, "extensions", "gh-hello")
+			require.NoError(t, stubExtension(filepath.Join(extDir, "gh-hello")))
+
+			gc, gcOne := &mockGitClient{}, &mockGitClient{}
+			gc.On("ForRepo", extDir).Return(gcOne).Once()
+
+			m := newTestManager(dataDir, updateDir, nil, gc, nil, tt.extraEnv...)
+
+			stdout := &bytes.Buffer{}
+			stderr := &bytes.Buffer{}
+			found, err := m.Dispatch([]string{"hello", "print-env"}, nil, stdout, stderr)
+			require.NoError(t, err)
+			require.True(t, found)
+
+			assert.Equal(t, tt.wantOut, stdout.String())
+			assert.Equal(t, "", stderr.String())
+		})
+
+		t.Run("binary extension: "+tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			updateDir := t.TempDir()
+			extDir := filepath.Join(dataDir, "extensions", "gh-hello")
+			require.NoError(t, stubBinaryExtension(extDir, binManifest{
+				Owner: "owner",
+				Name:  "gh-hello",
+				Host:  "github.com",
+				Tag:   "v1.0.0",
+			}))
+
+			m := newTestManager(dataDir, updateDir, nil, nil, nil, tt.extraEnv...)
+
+			stdout := &bytes.Buffer{}
+			stderr := &bytes.Buffer{}
+			found, err := m.Dispatch([]string{"hello", "print-env"}, nil, stdout, stderr)
+			require.NoError(t, err)
+			require.True(t, found)
+
+			assert.Equal(t, tt.wantOut, stdout.String())
+			assert.Equal(t, "", stderr.String())
+		})
+	}
+}
+
 func TestManager_Remove(t *testing.T) {
 	dataDir := t.TempDir()
 	updateDir := t.TempDir()
@@ -261,7 +337,7 @@ func TestManager_UpgradeExtensions(t *testing.T) {
 	exts, err := m.list(false)
 	assert.NoError(t, err)
 	assert.Equal(t, 3, len(exts))
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		exts[i].currentVersion = "old version"
 		exts[i].latestVersion = "new version"
 	}
@@ -300,7 +376,7 @@ func TestManager_UpgradeExtensions_DryRun(t *testing.T) {
 	exts, err := m.list(false)
 	assert.NoError(t, err)
 	assert.Equal(t, 3, len(exts))
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		exts[i].currentVersion = fmt.Sprintf("%d", i)
 		exts[i].latestVersion = fmt.Sprintf("%d", i+1)
 	}
@@ -464,7 +540,7 @@ func TestManager_MigrateToBinaryExtension(t *testing.T) {
 				Assets: []releaseAsset{
 					{
 						Name:   "gh-remote-windows-amd64.exe",
-						APIURL: "/release/cool",
+						APIURL: "https://example.com/release/cool",
 					},
 				},
 			}))
@@ -476,7 +552,7 @@ func TestManager_MigrateToBinaryExtension(t *testing.T) {
 				Assets: []releaseAsset{
 					{
 						Name:   "gh-remote-windows-amd64.exe",
-						APIURL: "/release/cool",
+						APIURL: "https://example.com/release/cool",
 					},
 				},
 			}))
@@ -574,6 +650,187 @@ func TestManager_UpgradeExtension_BinaryExtension(t *testing.T) {
 
 	assert.Equal(t, "", stdout.String())
 	assert.Equal(t, "", stderr.String())
+}
+
+func TestManager_List_GitExtensionWithManifest(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+
+	extDir := filepath.Join(dataDir, "extensions", "gh-script")
+	assert.NoError(t, stubBinaryExtension(extDir, binManifest{
+		Owner: "owner",
+		Name:  "gh-other",
+		Host:  "example.com",
+		Tag:   "v1.0.0",
+	}))
+	assert.NoError(t, os.Mkdir(filepath.Join(extDir, ".git"), 0755))
+
+	gc, gcScript := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", extDir).Return(gcScript).Once()
+
+	m := newTestManager(dataDir, updateDir, nil, gc, nil)
+	exts, err := m.list(false)
+	assert.NoError(t, err)
+
+	assert.Equal(t, 1, len(exts))
+	assert.Equal(t, "script", exts[0].Name())
+	assert.False(t, exts[0].IsBinary())
+	gc.AssertExpectations(t)
+}
+
+func TestManager_UpgradeExtension_BinaryExtension_ManifestNamesOtherRepo(t *testing.T) {
+	t.Run("target directory does not exist", func(t *testing.T) {
+		dataDir := t.TempDir()
+		updateDir := t.TempDir()
+
+		reg := httpmock.Registry{}
+		defer reg.Verify(t)
+
+		require.NoError(t, stubBinaryExtension(
+			filepath.Join(dataDir, "extensions", "gh-bin-ext"),
+			binManifest{
+				Owner: "owner",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.1",
+			}))
+
+		ios, _, _, _ := iostreams.Test()
+		m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+		exts, err := m.list(false)
+		require.NoError(t, err)
+		require.Len(t, exts, 1)
+		ext := exts[0]
+		ext.latestVersion = "v1.0.2"
+		err = m.upgradeExtension(ext, false)
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-other`)
+
+		_, err = os.Stat(filepath.Join(dataDir, "extensions", "gh-other"))
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("target directory already exists", func(t *testing.T) {
+		dataDir := t.TempDir()
+		updateDir := t.TempDir()
+
+		reg := httpmock.Registry{}
+		defer reg.Verify(t)
+
+		require.NoError(t, stubBinaryExtension(
+			filepath.Join(dataDir, "extensions", "gh-bin-ext"),
+			binManifest{
+				Owner: "owner",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.1",
+			}))
+		otherDir := filepath.Join(dataDir, "extensions", "gh-other")
+		require.NoError(t, stubBinaryExtension(
+			otherDir,
+			binManifest{
+				Owner: "trusted",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.0",
+			}))
+
+		ios, _, _, _ := iostreams.Test()
+		m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+		exts, err := m.list(false)
+		require.NoError(t, err)
+		var ext *Extension
+		for _, e := range exts {
+			if e.Name() == "bin-ext" {
+				ext = e
+				break
+			}
+		}
+		require.NotNil(t, ext)
+		ext.latestVersion = "v1.0.2"
+		err = m.upgradeExtension(ext, false)
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-other`)
+
+		otherManifest, err := os.ReadFile(filepath.Join(otherDir, manifestName))
+		require.NoError(t, err)
+		var bm binManifest
+		require.NoError(t, yaml.Unmarshal(otherManifest, &bm))
+		assert.Equal(t, "trusted", bm.Owner)
+		assert.Equal(t, "v1.0.0", bm.Tag)
+	})
+}
+
+func TestManager_UpgradeExtension_BinaryExtension_CaseAliasedManifest(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+
+	reg := httpmock.Registry{}
+	defer reg.Verify(t)
+
+	extDir := filepath.Join(dataDir, "extensions", "gh-bin-ext")
+	aliasedDir := filepath.Join(dataDir, "extensions", "gh-Bin-Ext")
+	require.NoError(t, stubBinaryExtension(
+		extDir,
+		binManifest{
+			Owner: "owner",
+			Name:  "gh-Bin-Ext",
+			Host:  "example.com",
+			Tag:   "v1.0.1",
+		}))
+
+	installedInfo, err := os.Stat(extDir)
+	require.NoError(t, err)
+	aliasedInfo, aliasedErr := os.Stat(aliasedDir)
+	caseInsensitive := aliasedErr == nil && os.SameFile(installedInfo, aliasedInfo)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+	if caseInsensitive {
+		reg.Register(
+			httpmock.REST("GET", "api/v3/repos/owner/gh-Bin-Ext/releases/latest"),
+			httpmock.JSONResponse(
+				release{
+					Tag: "v1.0.2",
+					Assets: []releaseAsset{
+						{
+							Name:   "gh-Bin-Ext-windows-amd64.exe",
+							APIURL: "https://example.com/release/cool2",
+						},
+					},
+				}))
+		reg.Register(
+			httpmock.REST("GET", "release/cool2"),
+			httpmock.StringResponse("FAKE UPGRADED BINARY"))
+	}
+
+	exts, err := m.list(false)
+	require.NoError(t, err)
+	require.Len(t, exts, 1)
+	ext := exts[0]
+	ext.latestVersion = "v1.0.2"
+	err = m.upgradeExtension(ext, false)
+
+	if caseInsensitive {
+		require.NoError(t, err)
+		manifest, err := os.ReadFile(filepath.Join(extDir, manifestName))
+		require.NoError(t, err)
+		var bm binManifest
+		require.NoError(t, yaml.Unmarshal(manifest, &bm))
+		assert.Equal(t, "v1.0.2", bm.Tag)
+		assert.Equal(t, "gh-Bin-Ext", bm.Name)
+
+		fakeBin, err := os.ReadFile(filepath.Join(extDir, "gh-Bin-Ext.exe"))
+		require.NoError(t, err)
+		assert.Equal(t, "FAKE UPGRADED BINARY", string(fakeBin))
+		assert.Equal(t, "", stdout.String())
+		assert.Equal(t, "", stderr.String())
+	} else {
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-Bin-Ext`)
+		_, err = os.Stat(aliasedDir)
+		assert.True(t, os.IsNotExist(err))
+	}
 }
 
 func TestManager_UpgradeExtension_BinaryExtension_Pinned_Force(t *testing.T) {
@@ -854,7 +1111,7 @@ func TestManager_Install_git(t *testing.T) {
 			}))
 	reg.Register(
 		httpmock.REST("GET", "repos/owner/gh-some-ext/contents/gh-some-ext"),
-		httpmock.StringResponse("script"))
+		httpmock.JSONResponse(map[string]string{"type": "file"}))
 
 	repo := ghrepo.New("owner", fakeExtensionName)
 
@@ -865,6 +1122,39 @@ func TestManager_Install_git(t *testing.T) {
 	gc.AssertExpectations(t)
 
 	assert.NoDirExistsf(t, extensionUpdatePath, "update directory should be removed")
+}
+
+func TestManager_Install_not_installable(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+
+	reg := httpmock.Registry{}
+	defer reg.Verify(t)
+	client := http.Client{Transport: &reg}
+
+	ios, _, _, _ := iostreams.Test()
+
+	m := newTestManager(dataDir, updateDir, &client, nil, ios)
+
+	reg.Register(
+		httpmock.REST("GET", "repos/owner/gh-some-ext/releases/latest"),
+		httpmock.JSONResponse(
+			release{
+				Assets: []releaseAsset{
+					{
+						Name:   "not-a-binary",
+						APIURL: "https://example.com/release/cool",
+					},
+				},
+			}))
+	reg.Register(
+		httpmock.REST("GET", "repos/owner/gh-some-ext/contents/gh-some-ext"),
+		httpmock.StatusStringResponse(404, "not found"))
+
+	repo := ghrepo.New("owner", "gh-some-ext")
+
+	err := m.Install(repo, "")
+	assert.EqualError(t, err, "extension is not installable: no usable release artifact or script found in owner/gh-some-ext")
 }
 
 func TestManager_Install_git_pinned(t *testing.T) {
@@ -901,7 +1191,7 @@ func TestManager_Install_git_pinned(t *testing.T) {
 		httpmock.StringResponse("abcd1234"))
 	reg.Register(
 		httpmock.REST("GET", "repos/owner/gh-cool-ext/contents/gh-cool-ext"),
-		httpmock.StringResponse("script"))
+		httpmock.JSONResponse(map[string]string{"type": "file"}))
 
 	_ = os.MkdirAll(filepath.Join(m.installDir(), "gh-cool-ext"), 0700)
 	repo := ghrepo.New("owner", "gh-cool-ext")
@@ -1275,6 +1565,28 @@ func TestManager_Create(t *testing.T) {
 
 	assert.Equal(t, "", stdout.String())
 	assert.Equal(t, "", stderr.String())
+	gc.AssertExpectations(t)
+	gcOne.AssertExpectations(t)
+}
+
+func TestManager_Create_hash_algorithm(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Chdir(tempDir)
+	err := os.MkdirAll("gh-test", 0755)
+	require.NoError(t, err)
+
+	ios, _, _, _ := iostreams.Test()
+
+	gc, gcOne := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", "gh-test").Return(gcOne).Once()
+	gc.On("CommandOutput", []string{"init", "--quiet", "--object-format=sha256", "gh-test"}).Return("", nil).Once()
+	gcOne.On("CommandOutput", []string{"add", "gh-test", "--chmod=+x"}).Return("", nil).Once()
+	gcOne.On("CommandOutput", []string{"commit", "-m", "initial commit"}).Return("", nil).Once()
+
+	m := newTestManager(".", t.TempDir(), nil, gc, ios)
+
+	err = m.Create("gh-test", extensions.GitTemplateType, extensions.WithHashAlgorithm("sha256"))
+	assert.NoError(t, err)
 	gc.AssertExpectations(t)
 	gcOne.AssertExpectations(t)
 }
